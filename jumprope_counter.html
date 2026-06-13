@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Jump Rope Counter</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background:#0b0f14;
+    color:#fff;
+    overflow:hidden;
+    height:100vh;
+    width:100vw;
+  }
+  #container {
+    position:relative;
+    width:100vw;
+    height:100vh;
+  }
+  video, canvas {
+    position:absolute;
+    top:0; left:0;
+    width:100%;
+    height:100%;
+    object-fit:cover;
+    transform: scaleX(-1); /* mirror front camera */
+  }
+  #overlay {
+    position:absolute;
+    top:0; left:0; right:0;
+    padding:env(safe-area-inset-top, 14px) 14px 0 14px;
+    display:flex;
+    justify-content:space-between;
+    gap:10px;
+    pointer-events:none;
+    z-index:5;
+  }
+  .stat {
+    background:rgba(0,0,0,0.55);
+    backdrop-filter: blur(6px);
+    border-radius:14px;
+    padding:10px 16px;
+    text-align:center;
+    flex:1;
+  }
+  .stat .label {
+    font-size:11px;
+    text-transform:uppercase;
+    letter-spacing:1px;
+    color:#9fb3c8;
+  }
+  .stat .value {
+    font-size:28px;
+    font-weight:700;
+    line-height:1.2;
+  }
+  #bottomBar {
+    position:absolute;
+    bottom:0; left:0; right:0;
+    padding:14px 14px env(safe-area-inset-bottom, 14px) 14px;
+    display:flex;
+    gap:10px;
+    z-index:5;
+  }
+  button {
+    flex:1;
+    border:none;
+    border-radius:14px;
+    padding:16px;
+    font-size:17px;
+    font-weight:600;
+    background:#1f6feb;
+    color:#fff;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button.secondary { background:#2d333b; }
+  button:active { opacity:0.7; }
+  #status {
+    position:absolute;
+    top:50%; left:50%;
+    transform:translate(-50%,-50%);
+    background:rgba(0,0,0,0.7);
+    padding:16px 24px;
+    border-radius:12px;
+    font-size:16px;
+    text-align:center;
+    z-index:6;
+    max-width:85%;
+  }
+  #status.hidden { display:none; }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" playsinline autoplay muted></video>
+  <canvas id="canvas"></canvas>
+
+  <div id="overlay">
+    <div class="stat">
+      <div class="label">Skips</div>
+      <div class="value" id="countVal">0</div>
+    </div>
+    <div class="stat">
+      <div class="label">Skips / sec</div>
+      <div class="value" id="spsVal">0.0</div>
+    </div>
+    <div class="stat">
+      <div class="label">Time</div>
+      <div class="value" id="timeVal">0:00</div>
+    </div>
+  </div>
+
+  <div id="status">Tap "Start" then allow camera access.<br>Stand back so your full body (or at least hips) is visible.</div>
+
+  <div id="bottomBar">
+    <button id="startBtn">Start</button>
+    <button id="resetBtn" class="secondary">Reset</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const countVal = document.getElementById('countVal');
+const spsVal = document.getElementById('spsVal');
+const timeVal = document.getElementById('timeVal');
+const startBtn = document.getElementById('startBtn');
+const resetBtn = document.getElementById('resetBtn');
+
+let pose = null;
+let running = false;
+let count = 0;
+let startTime = null;
+let timestamps = [];
+
+// Smoothing & jump detection state
+let hipYHistory = [];        // recent smoothed hip Y values
+let smoothedY = null;
+const SMOOTH_ALPHA = 0.35;   // exponential smoothing factor
+let state = 'unknown';       // 'up' or 'down' relative to baseline
+let baselineY = null;        // running baseline (standing hip position)
+const BASELINE_ALPHA = 0.02; // slow adaptation
+let lastJumpTime = 0;
+const MIN_JUMP_INTERVAL = 0.25; // seconds, debouncing
+
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+function formatTime(sec) {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2,'0')}`;
+}
+
+function onResults(results) {
+  ctx.save();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (!results.poseLandmarks) {
+    ctx.restore();
+    return;
+  }
+
+  const lm = results.poseLandmarks;
+  // Hip landmarks: 23 (left), 24 (right)
+  const leftHip = lm[23];
+  const rightHip = lm[24];
+
+  if (leftHip && rightHip &&
+      leftHip.visibility > 0.5 && rightHip.visibility > 0.5) {
+
+    const hipY = (leftHip.y + rightHip.y) / 2; // normalized 0..1, smaller = higher up
+
+    // Exponential smoothing
+    if (smoothedY === null) {
+      smoothedY = hipY;
+      baselineY = hipY;
+    } else {
+      smoothedY = SMOOTH_ALPHA * hipY + (1 - SMOOTH_ALPHA) * smoothedY;
+    }
+
+    // Draw a marker on hip position for visual feedback
+    const px = ((leftHip.x + rightHip.x) / 2) * canvas.width;
+    const py = smoothedY * canvas.height;
+    ctx.beginPath();
+    ctx.arc(px, py, 10, 0, 2 * Math.PI);
+    ctx.fillStyle = '#1f6feb';
+    ctx.fill();
+
+    if (running) {
+      // Adaptive baseline: only adapt when near baseline (standing), to avoid drift during jumps
+      const diffFromBaseline = baselineY - smoothedY; // positive = higher than baseline (jumped up)
+      const threshold = 0.012; // normalized units, tune for sensitivity
+
+      if (Math.abs(diffFromBaseline) < threshold) {
+        baselineY = BASELINE_ALPHA * smoothedY + (1 - BASELINE_ALPHA) * baselineY;
+      }
+
+      const now = performance.now() / 1000;
+
+      if (state === 'unknown') {
+        state = 'down';
+      } else if (state === 'down' && diffFromBaseline > threshold) {
+        state = 'up';
+      } else if (state === 'up' && diffFromBaseline < threshold * 0.4) {
+        // Landed back down -> count one jump
+        if (now - lastJumpTime > MIN_JUMP_INTERVAL) {
+          count++;
+          timestamps.push(now);
+          lastJumpTime = now;
+          countVal.textContent = count;
+        }
+        state = 'down';
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+async function setupPose() {
+  pose = new Pose({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`
+  });
+  pose.setOptions({
+    modelComplexity: 1,
+    smoothLandmarks: true,
+    enableSegmentation: false,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+  pose.onResults(onResults);
+}
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+async function frameLoop() {
+  if (video.readyState >= 2) {
+    await pose.send({ image: video });
+  }
+  requestAnimationFrame(frameLoop);
+}
+
+function updateStats() {
+  if (!running || startTime === null) return;
+  const elapsed = (performance.now() / 1000) - startTime;
+  timeVal.textContent = formatTime(elapsed);
+
+  // SPS over last 5 seconds
+  const now = performance.now() / 1000;
+  const recent = timestamps.filter(t => now - t <= 5);
+  const sps = recent.length / Math.min(5, elapsed || 1);
+  spsVal.textContent = sps.toFixed(1);
+
+  requestAnimationFrame(updateStats);
+}
+
+startBtn.addEventListener('click', async () => {
+  if (!running) {
+    try {
+      statusEl.textContent = 'Loading camera and model...';
+      statusEl.classList.remove('hidden');
+
+      if (!pose) await setupPose();
+      if (!video.srcObject) await startCamera();
+
+      statusEl.classList.add('hidden');
+      running = true;
+      startTime = performance.now() / 1000;
+      startBtn.textContent = 'Pause';
+      frameLoop();
+      updateStats();
+    } catch (err) {
+      statusEl.textContent = 'Camera error: ' + err.message + '\nMake sure you allowed camera permission and are using HTTPS.';
+      statusEl.classList.remove('hidden');
+    }
+  } else {
+    running = false;
+    startBtn.textContent = 'Resume';
+  }
+});
+
+resetBtn.addEventListener('click', () => {
+  count = 0;
+  timestamps = [];
+  countVal.textContent = '0';
+  spsVal.textContent = '0.0';
+  timeVal.textContent = '0:00';
+  startTime = running ? performance.now() / 1000 : null;
+  state = 'unknown';
+  baselineY = null;
+  smoothedY = null;
+});
+</script>
+</body>
+</html>
